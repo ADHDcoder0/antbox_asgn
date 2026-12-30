@@ -48,7 +48,7 @@ SELECT
         SELECT e.status
         FROM events e
         WHERE e.order_id = o.order_id
-        ORDER BY e.event_time DESC, e.event_id DESC
+        ORDER BY e.event_time DESC, e.arrival_seq DESC, e.event_id DESC
         LIMIT 1
     ) AS latest_status,
     CASE o.tier
@@ -106,7 +106,10 @@ CREATE VIEW v_overcharge_cancelled AS
 SELECT
     i.invoice_id,
     i.order_id,
-    o.carrier_code,
+    CASE
+        WHEN o.carrier_code = 'UNKNOWN' THEN i.carrier_code
+        ELSE o.carrier_code
+    END AS carrier_code,
     o.tier,
     'cancelled_order' AS reason,
     i.amount_cents
@@ -122,7 +125,10 @@ WITH ranked AS (
     SELECT
         i.invoice_id,
         i.order_id,
-        o.carrier_code,
+        CASE
+            WHEN o.carrier_code = 'UNKNOWN' THEN i.carrier_code
+            ELSE o.carrier_code
+        END AS carrier_code,
         o.tier,
         i.amount_cents,
         ROW_NUMBER() OVER (
@@ -145,11 +151,15 @@ WHERE rn > 1;
 
 -- 3c. Billing overcharge: carrier charge strictly above 102% of contracted rate.
 -- Integer arithmetic avoids float drift; exact 102% is not flagged.
+-- Falls back to the invoice carrier when the ERP order carrier is UNKNOWN.
 CREATE VIEW v_overcharge_rate AS
 SELECT
     i.invoice_id,
     i.order_id,
-    o.carrier_code,
+    CASE
+        WHEN o.carrier_code = 'UNKNOWN' THEN i.carrier_code
+        ELSE o.carrier_code
+    END AS carrier_code,
     o.tier,
     'rate_overcharge' AS reason,
     i.amount_cents - (rc.base_cents + rc.per_kg_cents * o.weight_kg) AS amount_cents,
@@ -157,7 +167,13 @@ SELECT
     (rc.base_cents + rc.per_kg_cents * o.weight_kg) AS contracted_cents
 FROM invoices i
 JOIN orders o ON o.order_id = i.order_id
-JOIN rate_card rc ON rc.carrier_code = o.carrier_code
+JOIN rate_card rc
+  ON rc.carrier_code = (
+      CASE
+          WHEN o.carrier_code = 'UNKNOWN' THEN i.carrier_code
+          ELSE o.carrier_code
+      END
+  )
 WHERE i.record_type = 'carrier_charge'
   AND i.amount_cents * 100 > (rc.base_cents + rc.per_kg_cents * o.weight_kg) * 102;
 
