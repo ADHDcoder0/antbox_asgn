@@ -47,7 +47,22 @@ gh api repos/ADHDcoder0/antbox_asgn/branches/main/protection
 ```
 
 ### Continuous deployment (Streamlit Community Cloud)
-Set up in Milestone 4: `main` is the production branch and `app.py` is the entry point. Every merge to `main` redeploys automatically.
+`app.py` automatically seeds (if needed), ingests, and reconciles `swiftship.db` on first startup — no API keys, secrets, or manual DB setup required.
+
+**Manual setup steps:**
+1. Ensure the GitHub repository (`ADHDcoder0/antbox_asgn`) is **public**.
+2. Merge `feature/dashboard` into `main` after GitHub Actions CI passes.
+3. Open [share.streamlit.io](https://share.streamlit.io) and sign in with GitHub.
+4. Click **Create app** → **Deploy a public app from GitHub**:
+   - **Repository:** `ADHDcoder0/antbox_asgn`
+   - **Branch:** `main`
+   - **Main file path:** `app.py`
+5. Click **Advanced settings** → set **Python version** to **`3.12`**.
+6. Click **Deploy**.
+7. Verify the live URL opens in a private/incognito browser window with no login required.
+8. Every subsequent merge to `main` automatically redeploys the live dashboard.
+
+> **Note:** Streamlit Community Cloud uses an ephemeral filesystem; when the container restarts, `swiftship.db` is rebuilt deterministically from `data/`.
 
 ## Merge strategy
 Feature branches merge into `main` through pull requests using **normal merge commits** (see [ENGINEERING_DECISIONS.md](ENGINEERING_DECISIONS.md), D8).
