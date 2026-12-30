@@ -217,6 +217,34 @@ def test_latest_status_by_event_time_and_delivered_stays_effective() -> None:
     assert exc_rows == [("orphan_conflict", "status_after_delivered", "ORD-CONTRA", "EVT-K2", 0)]
 
 
+def test_unknown_order_carrier_falls_back_to_invoice_carrier_and_tie_breaks_by_arrival() -> None:
+    conn = _make_memory_db()
+    # Order loaded with missing carrier ('UNKNOWN'), billed $9,999.00 by FAST (contracted $20.00)
+    _add_order(conn, "ORD-UNK", carrier="UNKNOWN", weight_kg=10, promised_date="2026-12-20")
+    # Same-second tie: EVT-9 arrives first (PickedUp), EVT-10 arrives second (Delivered)
+    _add_event(
+        conn, "EVT-9", "ORD-UNK", "PickedUp", "2026-12-19T12:00:00Z", carrier="UNKNOWN", arrival_seq=1
+    )
+    _add_event(
+        conn, "EVT-10", "ORD-UNK", "Delivered", "2026-12-19T12:00:00Z", carrier="UNKNOWN", arrival_seq=2
+    )
+    _add_invoice(conn, "INV-UNK", "ORD-UNK", 999900, carrier="FAST")
+
+    exceptions.rebuild_exceptions(conn)
+
+    latest = conn.execute(
+        "SELECT latest_status FROM v_order_facts WHERE order_id = 'ORD-UNK'"
+    ).fetchone()[0]
+    assert latest == "Delivered"
+
+    exc_rows = conn.execute(
+        "SELECT type, reason, order_id, invoice_id, carrier_code, amount_cents FROM exceptions"
+    ).fetchall()
+    assert exc_rows == [
+        ("billing_overcharge", "rate_overcharge", "ORD-UNK", "INV-UNK", "FAST", 997900)
+    ]
+
+
 # ------------------------------------------------------------------
 # End-to-end verification against data/answer_key.md
 # ------------------------------------------------------------------

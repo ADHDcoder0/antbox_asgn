@@ -97,3 +97,19 @@ def test_grounding_check_fails_on_tampered_values(tmp_path: Path) -> None:
         tampered_invoice = dispute["body"].replace("INV-2008", "INV-9999", 1)
         with pytest.raises(ValueError, match="ungrounded invoice_id"):
             emails.verify_grounded_text(conn, tampered_invoice)
+
+
+def test_diagnose_all_exception_types_cite_dates_and_pass_grounding(tmp_path: Path) -> None:
+    db_path = _bootstrap_db(tmp_path)
+    with sqlite3.connect(db_path) as conn:
+        exc_ids = [
+            r[0] for r in conn.execute("SELECT id FROM exceptions ORDER BY id").fetchall()
+        ]
+        assert len(exc_ids) == 18
+        for exc_id in exc_ids:
+            diag = emails.diagnose_exception(conn, exc_id)
+            text = diag["root_cause"]
+            assert "2026-12-" in text, f"Diagnosis for #{exc_id} omitted timestamp/date: {text}"
+            for raw_token in ("rate_overcharge", "duplicate_invoice", "cancelled_order", "orphan_invoice"):
+                assert raw_token not in text
+            emails.verify_grounded_text(conn, text)

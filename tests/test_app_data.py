@@ -262,3 +262,28 @@ def test_streamlit_app_renders_table_and_graph_views_preserving_filters() -> Non
     at.run()
     assert not at.exception
     assert at.sidebar.multiselect(key="filter_carriers").value == ["BOLT"]
+
+
+def test_streamlit_email_card_escapes_untrusted_html() -> None:
+    def _card_app() -> None:
+        import app as app_mod
+
+        payload_email = {
+            "subject": "Update <script>alert(1)</script>",
+            "body": (
+                "To: <img src=x onerror=alert(1)> Logistics Team\n"
+                "From: SwiftShip Ops\n"
+                "Subject: Update <script>alert(1)</script>\n\n"
+                "Hello <b>Team</b> & Co."
+            ),
+        }
+        app_mod._render_email_card("Test Card", payload_email)
+
+    at = AppTest.from_function(_card_app)
+    at.run()
+    assert not at.exception
+    rendered_blocks = "\n".join(m.value for m in at.markdown)
+    assert "<script>" not in rendered_blocks
+    assert "<img src=x" not in rendered_blocks
+    assert "&lt;script&gt;" in rendered_blocks
+    assert "&lt;img src=x" in rendered_blocks

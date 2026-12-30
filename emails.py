@@ -21,6 +21,19 @@ _INVOICE_ID_RE = re.compile(r"\bINV-\d+[A-Z]?\b")
 _EVENT_ID_RE = re.compile(r"\bEVT-\d+[A-Z]?\b")
 _DOLLAR_RE = re.compile(r"\$([\d,]+\.\d{2})")
 
+REASON_LABELS: dict[str, str] = {
+    "delivered_late": "late delivery past promised window",
+    "past_due_undelivered": "overdue undelivered shipment",
+    "stalled_over_48h": "shipment stalled over 48 hours",
+    "rate_overcharge": "carrier charge above the 102% rate-card tolerance",
+    "cancelled_order": "carrier billing on a cancelled order",
+    "duplicate_invoice": "duplicate carrier invoice on the same shipment",
+    "orphan_invoice": "orphan carrier invoice with no matching ERP order",
+    "orphan_event": "orphan tracking event with no matching ERP order",
+    "status_after_delivered": "contradictory tracking scan timed after delivery",
+    "movement_on_cancelled": "carrier tracking scan on a cancelled order",
+}
+
 
 def _parse_dollar_to_cents(dollar_str: str) -> int:
     clean = dollar_str.replace(",", "")
@@ -70,10 +83,19 @@ def diagnose_exception(conn: sqlite3.Connection, exception_id: int) -> dict[str,
             )
     elif exc["type"] == "billing_overcharge":
         inv_id = exc["invoice_id"] or "N/A"
+        matched_inv = next(
+            (inv for inv in invoices if inv["invoice_id"] == exc["invoice_id"]),
+            invoices[0] if invoices else None,
+        )
+        inv_date_clause = (
+            f" dated {matched_inv['invoice_date']}" if matched_inv is not None else ""
+        )
+        reason_label = REASON_LABELS.get(exc["reason"], exc["reason"].replace("_", " "))
         summary = (
-            f"Invoice {inv_id} on order {order_id} (carrier {exc['carrier_code']}) was flagged "
-            f"for {exc['reason']}. Total carrier charges billed are {invoiced_str} against a "
-            f"contracted rate of {contracted_str}, leaving {impact_str} at risk."
+            f"Invoice {inv_id}{inv_date_clause} on order {order_id} "
+            f"(carrier {exc['carrier_code']}) was flagged for {reason_label} "
+            f"as of {exceptions.AS_OF}. Total carrier charges billed are {invoiced_str} "
+            f"against a contracted rate of {contracted_str}, leaving {impact_str} at risk."
         )
     elif exc["type"] == "stalled_shipment" and erp is not None:
         summary = (
@@ -84,10 +106,31 @@ def diagnose_exception(conn: sqlite3.Connection, exception_id: int) -> dict[str,
             f"against a contracted rate of {contracted_str}."
         )
     else:
+        reason_label = REASON_LABELS.get(exc["reason"], exc["reason"].replace("_", " "))
+        matched_evt = next(
+            (e for e in ctx["tracking_events"] if e["event_id"] == exc["event_id"]),
+            ctx["tracking_events"][-1] if ctx["tracking_events"] else None,
+        )
+        matched_inv = next(
+            (inv for inv in invoices if inv["invoice_id"] == exc["invoice_id"]),
+            invoices[0] if invoices else None,
+        )
+        if exc["event_id"] and matched_evt is not None:
+            ref_clause = (
+                f"Tracking event {exc['event_id']} recorded at {matched_evt['event_time']} "
+                f"on order {order_id}"
+            )
+        elif exc["invoice_id"] and matched_inv is not None:
+            ref_clause = (
+                f"Invoice {exc['invoice_id']} dated {matched_inv['invoice_date']} "
+                f"on order {order_id}"
+            )
+        else:
+            ref_clause = f"Order {order_id} (as of {exceptions.AS_OF})"
         summary = (
-            f"Exception #{exc['id']} ({exc['type']} / {exc['reason']}) on order {order_id} "
-            f"(carrier {exc['carrier_code']}) has {impact_str} at risk; billed {invoiced_str} "
-            f"against contracted {contracted_str}."
+            f"{ref_clause} (carrier {exc['carrier_code']}) was flagged for {reason_label}, "
+            f"with {impact_str} at risk; carrier billing is {invoiced_str} against a "
+            f"contracted rate of {contracted_str}."
         )
 
     return {

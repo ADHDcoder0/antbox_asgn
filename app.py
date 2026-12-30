@@ -9,6 +9,7 @@ Usage:
 
 from __future__ import annotations
 
+import html
 import sqlite3
 from typing import Any
 
@@ -27,9 +28,6 @@ ELEVATED_COLOR = "#223144"
 PRIMARY_BLUE = "#4C8DFF"
 MAIN_TEXT = "#EDF2F8"
 SECONDARY_TEXT = "#A6B3C4"
-POSITIVE_COLOR = "#42B883"
-WARNING_COLOR = "#E5AD55"
-CRITICAL_COLOR = "#E16D73"
 
 st.set_page_config(
     page_title="SwiftShip Logistics — Logistics Reconciliation",
@@ -242,23 +240,26 @@ def _render_email_card(title: str, email_data: dict[str, Any]) -> None:
         st.markdown(f"**{title}**")
         if "To" in headers:
             st.markdown(
-                f"<p class='swiftship-email-meta'><strong>To:</strong> {headers['To']}</p>",
+                f"<p class='swiftship-email-meta'><strong>To:</strong> "
+                f"{html.escape(headers['To'])}</p>",
                 unsafe_allow_html=True,
             )
         if "From" in headers:
             st.markdown(
-                f"<p class='swiftship-email-meta'><strong>From:</strong> {headers['From']}</p>",
+                f"<p class='swiftship-email-meta'><strong>From:</strong> "
+                f"{html.escape(headers['From'])}</p>",
                 unsafe_allow_html=True,
             )
         subject_text = headers.get("Subject") or email_data.get("subject", "")
         if subject_text:
             st.markdown(
-                f"<p class='swiftship-email-meta'><strong>Subject:</strong> {subject_text}</p>",
+                f"<p class='swiftship-email-meta'><strong>Subject:</strong> "
+                f"{html.escape(subject_text)}</p>",
                 unsafe_allow_html=True,
             )
         st.divider()
         st.markdown(
-            f"<div class='swiftship-email-body'>{content}</div>",
+            f"<div class='swiftship-email-body'>{html.escape(content)}</div>",
             unsafe_allow_html=True,
         )
 

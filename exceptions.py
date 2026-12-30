@@ -86,14 +86,38 @@ def apply_rules_views(conn: sqlite3.Connection, as_of: str = AS_OF) -> None:
     )
 
 
+def _exception_natural_key(
+    exc_type: str,
+    reason: str,
+    order_id: str | None,
+    invoice_id: str | None,
+    event_id: str | None,
+) -> tuple[str, str, str, str, str]:
+    return (
+        exc_type,
+        reason,
+        order_id or "",
+        invoice_id or "",
+        event_id or "",
+    )
+
+
 def rebuild_exceptions(conn: sqlite3.Connection, as_of: str = AS_OF) -> int:
     """Rebuild the exceptions table from scratch with strict no-double-counting.
 
+    Preserves existing primary-key IDs for unchanged natural exception keys so
+    operator audit_log entries remain linked across quarantine replays.
     Returns the number of exception rows written.
     """
     apply_rules_views(conn, as_of=as_of)
 
     with conn:
+        existing_ids: dict[tuple[str, str, str, str, str], int] = {
+            _exception_natural_key(r[1], r[2], r[3], r[4], r[5]): r[0]
+            for r in conn.execute(
+                "SELECT id, type, reason, order_id, invoice_id, event_id FROM exceptions"
+            ).fetchall()
+        }
         conn.execute("DELETE FROM exceptions")
         rows_to_insert: list[tuple[Any, ...]] = []
 
@@ -298,12 +322,34 @@ def rebuild_exceptions(conn: sqlite3.Connection, as_of: str = AS_OF) -> int:
                 )
             )
 
-        conn.executemany(
-            "INSERT INTO exceptions "
-            "(type, reason, order_id, invoice_id, event_id, carrier_code, tier, amount_cents, note) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            rows_to_insert,
-        )
+        preserved_rows: list[tuple[Any, ...]] = []
+        fresh_rows: list[tuple[Any, ...]] = []
+        used_ids: set[int] = set()
+        for row in rows_to_insert:
+            key = _exception_natural_key(row[0], row[1], row[2], row[3], row[4])
+            prior_id = existing_ids.get(key)
+            if prior_id is not None and prior_id not in used_ids:
+                used_ids.add(prior_id)
+                preserved_rows.append((prior_id, *row))
+            else:
+                fresh_rows.append(row)
+
+        if preserved_rows:
+            conn.executemany(
+                "INSERT INTO exceptions "
+                "(id, type, reason, order_id, invoice_id, event_id, "
+                "carrier_code, tier, amount_cents, note) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                preserved_rows,
+            )
+        if fresh_rows:
+            conn.executemany(
+                "INSERT INTO exceptions "
+                "(type, reason, order_id, invoice_id, event_id, "
+                "carrier_code, tier, amount_cents, note) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                fresh_rows,
+            )
 
     return len(rows_to_insert)
 
