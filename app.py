@@ -14,6 +14,7 @@ from typing import Any
 
 import streamlit as st
 
+import emails
 import exceptions
 
 st.set_page_config(
@@ -175,9 +176,10 @@ def main() -> None:
             types=selected_types or None,
         )
 
-        tab_overview, tab_quarantine = st.tabs(
+        tab_overview, tab_diagnosis, tab_quarantine = st.tabs(
             [
                 f"Exceptions & Impact ({len(filtered)})",
+                "Diagnosis & Emails",
                 f"Quarantine ({len(quarantine_rows)})",
             ]
         )
@@ -277,6 +279,29 @@ def main() -> None:
                 hide_index=True,
                 width="stretch",
             )
+
+        with tab_diagnosis:
+            st.subheader("Top 3 Exceptions — Plain-English Root Causes")
+            st.caption("Generated strictly from SQLite values (no LLM calls).")
+            for idx, diag in enumerate(emails.diagnose_top_exceptions(conn, limit=3), start=1):
+                st.markdown(
+                    f"**#{idx} — {diag['order_id']} ({diag['type']} / {diag['reason']} · "
+                    f"{exceptions.fmt_usd(diag['amount_cents'])})**"
+                )
+                st.write(diag["root_cause"])
+
+            st.divider()
+            col_dispute, col_customer = st.columns(2)
+
+            with col_dispute:
+                dispute = emails.carrier_dispute_email(conn)
+                st.subheader(f"Carrier Dispute Notice ({dispute['carrier_code']})")
+                st.code(dispute["body"], language="text")
+
+            with col_customer:
+                update = emails.customer_update_email(conn)
+                st.subheader(f"Customer Update ({update['order_id']})")
+                st.code(update["body"], language="text")
 
         with tab_quarantine:
             st.subheader("Quarantined Records (Unreadable or Conflicting)")
