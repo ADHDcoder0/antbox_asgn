@@ -10,16 +10,28 @@ Usage:
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+import pandas as pd
 
 import ingest
 import seed
 
 AS_OF = "2026-12-31T00:00:00Z"
 VALID_AUDIT_ACTIONS = ("Approve Dispute", "Mark Resolved", "Escalate")
+
+EXCEPTION_TYPE_LABELS: dict[str, str] = {
+    "sla_breach": "SLA Breach",
+    "billing_overcharge": "Billing Overcharge",
+    "stalled_shipment": "Stalled Shipment",
+    "orphan_conflict": "Orphan / Conflict",
+}
+
+_RECORD_ID_RE = re.compile(r"\b(?:ORD|INV|EVT)-[A-Za-z0-9]+\b")
 DEFAULT_DB_PATH = Path(__file__).resolve().parent / "swiftship.db"
 RULES_SQL_PATH = Path(__file__).resolve().parent / "rules.sql"
 
@@ -680,6 +692,173 @@ def get_audit_log(
         }
         for r in rows
     ]
+
+
+def format_exception_type(exc_type: str | None) -> str:
+    """Return a human-readable display label without mutating internal exception types."""
+    if exc_type is None or not str(exc_type).strip():
+        return "Unknown"
+    cleaned = str(exc_type).strip()
+    if cleaned in EXCEPTION_TYPE_LABELS:
+        return EXCEPTION_TYPE_LABELS[cleaned]
+    return cleaned.replace("_", " ").title()
+
+
+def build_exceptions_dataframe(
+    rows: list[dict[str, Any]],
+    latest_actions: dict[int, str] | None = None,
+) -> pd.DataFrame:
+    """Build the canonical filtered exceptions DataFrame shared by Graph and Table views."""
+    columns = [
+        "id",
+        "order_id",
+        "invoice_id",
+        "event_id",
+        "carrier_code",
+        "type",
+        "reason",
+        "tier",
+        "amount_cents",
+        "note",
+        "status",
+    ]
+    if not rows:
+        empty = pd.DataFrame(columns=columns)
+        empty["amount_cents"] = empty["amount_cents"].astype("int64")
+        return empty
+
+    actions = latest_actions or {}
+    normalised: list[dict[str, Any]] = []
+    for row in rows:
+        carrier = str(row.get("carrier_code") or "").strip() or "UNKNOWN"
+        exc_type = str(row.get("type") or "").strip() or "unknown"
+        tier = str(row.get("tier") or "").strip() or "N/A"
+        exc_id = row.get("id")
+        normalised.append(
+            {
+                "id": exc_id,
+                "order_id": str(row.get("order_id") or "").strip(),
+                "invoice_id": str(row.get("invoice_id") or "").strip(),
+                "event_id": str(row.get("event_id") or "").strip(),
+                "carrier_code": carrier,
+                "type": exc_type,
+                "reason": str(row.get("reason") or "").strip(),
+                "tier": tier,
+                "amount_cents": int(row.get("amount_cents") or 0),
+                "note": str(row.get("note") or "").strip(),
+                "status": actions.get(exc_id, "Open"),
+            }
+        )
+    return pd.DataFrame(normalised, columns=columns)
+
+
+def format_exceptions_for_display(df: pd.DataFrame) -> pd.DataFrame:
+    """Create a display-only copy of the filtered DataFrame for the Table view.
+
+    Original internal identifiers and columns in `df` are never modified.
+    """
+    display_columns = [
+        "Exception ID",
+        "Order ID",
+        "Carrier",
+        "Exception Type",
+        "Customer Tier",
+        "Amount at Risk",
+        "Status",
+    ]
+    if df.empty:
+        return pd.DataFrame(columns=display_columns)
+
+    display_df = df.copy()
+    return pd.DataFrame(
+        {
+            "Exception ID": display_df["id"],
+            "Order ID": display_df["order_id"].apply(lambda v: v if str(v).strip() else "—"),
+            "Carrier": display_df["carrier_code"].apply(
+                lambda v: str(v).strip() if pd.notna(v) and str(v).strip() else "UNKNOWN"
+            ),
+            "Exception Type": display_df["type"].apply(format_exception_type),
+            "Customer Tier": display_df["tier"].apply(
+                lambda v: str(v).strip() if pd.notna(v) and str(v).strip() else "N/A"
+            ),
+            "Amount at Risk": display_df["amount_cents"].apply(lambda c: fmt_usd(int(c))),
+            "Status": display_df["status"],
+        },
+        columns=display_columns,
+    )
+
+
+def aggregate_exposure_by_type(df: pd.DataFrame) -> pd.DataFrame:
+    """Aggregate financial exposure by exception type from a shared filtered DataFrame."""
+    columns = ["type", "label", "count", "amount_cents", "amount_usd", "amount_label"]
+    if df.empty:
+        return pd.DataFrame(columns=columns)
+
+    working = df.copy()
+    working["type"] = working["type"].apply(
+        lambda v: str(v).strip() if pd.notna(v) and str(v).strip() else "unknown"
+    )
+    grouped = (
+        working.groupby("type", as_index=False)
+        .agg(count=("amount_cents", "size"), amount_cents=("amount_cents", "sum"))
+    )
+    grouped["amount_cents"] = grouped["amount_cents"].astype("int64")
+    grouped["label"] = grouped["type"].apply(format_exception_type)
+    grouped["amount_usd"] = grouped["amount_cents"] / 100.0
+    grouped["amount_label"] = grouped["amount_cents"].apply(lambda c: fmt_usd(int(c)))
+    grouped = grouped.sort_values(
+        by=["amount_cents", "label"], ascending=[False, True]
+    ).reset_index(drop=True)
+    return grouped[columns]
+
+
+def aggregate_exposure_by_carrier(df: pd.DataFrame) -> pd.DataFrame:
+    """Aggregate financial exposure by carrier from a shared filtered DataFrame."""
+    columns = ["carrier_code", "count", "amount_cents", "amount_usd", "amount_label"]
+    if df.empty:
+        return pd.DataFrame(columns=columns)
+
+    working = df.copy()
+    working["carrier_code"] = working["carrier_code"].apply(
+        lambda v: str(v).strip() if pd.notna(v) and str(v).strip() else "UNKNOWN"
+    )
+    grouped = (
+        working.groupby("carrier_code", as_index=False)
+        .agg(count=("amount_cents", "size"), amount_cents=("amount_cents", "sum"))
+    )
+    grouped["amount_cents"] = grouped["amount_cents"].astype("int64")
+    grouped["amount_usd"] = grouped["amount_cents"] / 100.0
+    grouped["amount_label"] = grouped["amount_cents"].apply(lambda c: fmt_usd(int(c)))
+    grouped = grouped.sort_values(
+        by=["amount_cents", "carrier_code"], ascending=[False, True]
+    ).reset_index(drop=True)
+    return grouped[columns]
+
+
+def explain_quarantine_reason(source: str, raw_text: str, reason: str) -> tuple[str, str]:
+    """Return (record_id, plain_english_explanation) for a quarantined record."""
+    match = _RECORD_ID_RE.search(raw_text or "")
+    record_id = match.group(0) if match else "Unknown"
+    lowered = (reason or "").lower()
+
+    if lowered.startswith("conflict:"):
+        summary = "Conflicting duplicate ID; the first valid record was kept."
+    elif "malformed csv row" in lowered:
+        summary = "Incomplete CSV row with missing or extra columns."
+    elif "currency symbol" in lowered:
+        summary = "Currency symbol does not match the currency code."
+    elif "date" in lowered or "timestamp" in lowered:
+        summary = "Invalid or unsupported date format (expected ISO 8601, DD/MM/YYYY, or DD-Mon-YYYY)."
+    elif "money" in lowered:
+        summary = "Non-numeric or improperly formatted monetary amount."
+    elif "order_id" in lowered:
+        summary = "Missing required Order ID."
+    elif "status" in lowered:
+        summary = "Unrecognized carrier tracking status."
+    else:
+        summary = f"Failed {source} validation rules."
+
+    return record_id, summary
 
 
 def run_reconciliation(
