@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 import exceptions
+import ingest
 
 
 def _bootstrap_db(tmp_path: Path) -> Path:
@@ -64,3 +65,42 @@ def test_invalid_audit_action_or_unknown_exception_raises(tmp_path: Path) -> Non
 
         with pytest.raises(ValueError, match="not found"):
             exceptions.record_audit_action(conn, 999999, "Escalate")
+
+
+def test_audit_log_survives_quarantine_replay_and_rebuild(tmp_path: Path) -> None:
+    db_path = _bootstrap_db(tmp_path)
+    fx_rates = ingest.load_fx_rates(tmp_path / "data" / "fx_rates.csv")
+
+    with sqlite3.connect(db_path) as conn:
+        exc_id_before = conn.execute(
+            "SELECT id FROM exceptions WHERE order_id = 'ORD-2001' AND type = 'sla_breach'"
+        ).fetchone()[0]
+        exceptions.record_audit_action(conn, exc_id_before, "Escalate", "Initial escalation")
+
+        # Replay a quarantined order (which triggers rebuild_exceptions in the UI)
+        q_id, raw_text = conn.execute(
+            "SELECT id, raw_text FROM quarantine WHERE raw_text LIKE 'ORD-9001,%'"
+        ).fetchone()
+        res = ingest.replay_quarantined_record(
+            conn, q_id, raw_text.replace("yesterday", "2026-12-31"), fx_rates
+        )
+        assert res["ok"] is True
+        exceptions.rebuild_exceptions(conn)
+
+        # Exception ID and audit_log linkage must remain 100% intact
+        exc_id_after = conn.execute(
+            "SELECT id FROM exceptions WHERE order_id = 'ORD-2001' AND type = 'sla_breach'"
+        ).fetchone()[0]
+        assert exc_id_after == exc_id_before
+        assert exceptions.get_latest_audit_actions(conn)[exc_id_after] == "Escalate"
+
+        log_entries = exceptions.get_audit_log(conn)
+        assert len(log_entries) == 1
+        assert log_entries[0]["order_id"] == "ORD-2001"
+        assert log_entries[0]["exception_type"] == "sla_breach"
+
+        dangling = conn.execute(
+            "SELECT COUNT(*) FROM audit_log a "
+            "LEFT JOIN exceptions e ON e.id = a.exception_id WHERE e.id IS NULL"
+        ).fetchone()[0]
+        assert dangling == 0
