@@ -117,6 +117,45 @@ def _render_side_by_side_detail(conn: sqlite3.Connection, exception_id: int) -> 
                 width="stretch",
             )
 
+    # Operator workflow actions persisted to audit_log
+    st.markdown("**Operator Actions (saved to `audit_log`)**")
+    action_note = st.text_input(
+        "Optional note",
+        key=f"audit_note_{exception_id}",
+        placeholder="e.g., Dispute notice sent to BOLT billing team",
+    )
+    b_approve, b_resolve, b_escalate = st.columns(3)
+    clicked_action: str | None = None
+    if b_approve.button("Approve Dispute", key=f"btn_approve_{exception_id}", width="stretch"):
+        clicked_action = "Approve Dispute"
+    if b_resolve.button("Mark Resolved", key=f"btn_resolve_{exception_id}", width="stretch"):
+        clicked_action = "Mark Resolved"
+    if b_escalate.button("Escalate", key=f"btn_escalate_{exception_id}", width="stretch"):
+        clicked_action = "Escalate"
+
+    if clicked_action is not None:
+        exceptions.record_audit_action(conn, exception_id, clicked_action, action_note)
+        st.session_state["audit_feedback"] = (
+            f"Recorded '{clicked_action}' for Exception #{exception_id}."
+        )
+        st.rerun()
+
+    exc_history = exceptions.get_audit_log(conn, exception_id=exception_id)
+    if exc_history:
+        st.caption("Action history for this exception:")
+        st.dataframe(
+            [
+                {
+                    "Timestamp (UTC)": h["created_at"],
+                    "Action": h["action"],
+                    "Note": h["note"],
+                }
+                for h in exc_history
+            ],
+            hide_index=True,
+            width="stretch",
+        )
+
 
 def main() -> None:
     db_path = bootstrap_database()
@@ -134,6 +173,8 @@ def main() -> None:
         refunds = exceptions.get_customer_refunds(conn)
         all_exceptions = exceptions.get_filtered_exceptions(conn)
         quarantine_rows = exceptions.get_quarantine_records(conn)
+        latest_actions = exceptions.get_latest_audit_actions(conn)
+        audit_rows = exceptions.get_audit_log(conn)
 
         # KPI Row
         k1, k2, k3, k4 = st.columns(4)
@@ -177,11 +218,12 @@ def main() -> None:
             types=selected_types or None,
         )
 
-        tab_overview, tab_diagnosis, tab_quarantine = st.tabs(
+        tab_overview, tab_diagnosis, tab_quarantine, tab_audit = st.tabs(
             [
                 f"Exceptions & Impact ({len(filtered)})",
                 "Diagnosis & Emails",
                 f"Quarantine ({len(quarantine_rows)})",
+                f"Audit Log ({len(audit_rows)})",
             ]
         )
 
@@ -228,6 +270,9 @@ def main() -> None:
             st.divider()
             st.subheader("Exceptions (click a row to inspect ERP, Tracking & Billing)")
 
+            if "audit_feedback" in st.session_state:
+                st.success(st.session_state.pop("audit_feedback"))
+
             if not filtered:
                 st.info("No exceptions match the selected filters.")
             else:
@@ -242,6 +287,7 @@ def main() -> None:
                         "Carrier": e["carrier_code"],
                         "Tier": e["tier"],
                         "At Risk": exceptions.fmt_usd(e["amount_cents"]),
+                        "Latest Action": latest_actions.get(e["id"], "Open"),
                     }
                     for e in filtered
                 ]
@@ -365,6 +411,29 @@ def main() -> None:
                         st.rerun()
                     else:
                         st.error(f"Replay rejected: {result['message']}")
+
+        with tab_audit:
+            st.subheader("Operator Audit Log")
+            st.caption("Every Approve Dispute, Mark Resolved, and Escalate action is saved in SQLite.")
+            if not audit_rows:
+                st.info("No operator actions recorded yet. Select an exception to log an action.")
+            else:
+                st.dataframe(
+                    [
+                        {
+                            "Audit ID": a["id"],
+                            "Timestamp (UTC)": a["created_at"],
+                            "Exception ID": a["exception_id"],
+                            "Order ID": a["order_id"],
+                            "Type": a["exception_type"],
+                            "Action": a["action"],
+                            "Note": a["note"],
+                        }
+                        for a in audit_rows
+                    ],
+                    hide_index=True,
+                    width="stretch",
+                )
 
 
 if __name__ == "__main__":
