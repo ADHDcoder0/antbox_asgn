@@ -1,0 +1,301 @@
+"""SwiftShip Logistics Reconciliation Dashboard (Streamlit).
+
+Presentation layer only: reads precomputed figures from SQLite via helpers in
+exceptions.py and automatically bootstraps the database on first run.
+
+Usage:
+    streamlit run app.py
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from typing import Any
+
+import streamlit as st
+
+import exceptions
+
+st.set_page_config(
+    page_title="SwiftShip Reconciliation Dashboard",
+    page_icon="📦",
+    layout="wide",
+)
+
+
+@st.cache_resource
+def bootstrap_database() -> str:
+    """Seed, ingest, and reconcile once per server startup if DB is missing."""
+    exceptions.ensure_database()
+    return str(exceptions.DEFAULT_DB_PATH)
+
+
+def _open_db(db_path: str) -> sqlite3.Connection:
+    return sqlite3.connect(db_path)
+
+
+def _render_side_by_side_detail(conn: sqlite3.Connection, exception_id: int) -> None:
+    ctx = exceptions.get_exception_context(conn, exception_id)
+    exc = ctx["exception"]
+
+    st.subheader(
+        f"Record Detail — Exception #{exc['id']} "
+        f"({exc['type']} / {exc['reason']} · {exceptions.fmt_usd(exc['amount_cents'])})"
+    )
+    if exc["note"]:
+        st.caption(f"Rule note: {exc['note']}")
+
+    col_erp, col_track, col_inv = st.columns(3)
+
+    with col_erp:
+        st.markdown("**1. ERP Order**")
+        erp = ctx["erp_order"]
+        if erp is None:
+            st.warning(f"No matching ERP order found for `{exc['order_id'] or 'N/A'}`.")
+        else:
+            contracted_str = (
+                exceptions.fmt_usd(erp["contracted_cents"])
+                if erp["contracted_cents"] is not None
+                else "N/A"
+            )
+            st.table(
+                [
+                    {"Field": "Order ID", "Value": erp["order_id"]},
+                    {"Field": "Customer", "Value": erp["customer_name"]},
+                    {"Field": "Tier", "Value": erp["tier"]},
+                    {"Field": "Carrier", "Value": erp["carrier_code"]},
+                    {"Field": "Order Value", "Value": exceptions.fmt_usd(erp["value_cents"])},
+                    {"Field": "Weight (kg)", "Value": str(erp["weight_kg"])},
+                    {"Field": "Contracted Rate", "Value": contracted_str},
+                    {"Field": "Promised Date", "Value": erp["promised_date"]},
+                    {"Field": "ERP Status", "Value": erp["status"]},
+                    {"Field": "Delivered At", "Value": erp["delivered_at"] or "Not delivered"},
+                    {"Field": "Latest Event Status", "Value": erp["latest_status"] or "None"},
+                ]
+            )
+
+    with col_track:
+        st.markdown("**2. Carrier Tracking (by event time)**")
+        events = ctx["tracking_events"]
+        if not events:
+            st.info("No tracking events recorded.")
+        else:
+            st.dataframe(
+                [
+                    {
+                        "Event ID": e["event_id"],
+                        "Status": e["status"],
+                        "Event Time (UTC)": e["event_time"],
+                        "Arrival #": e["arrival_seq"],
+                    }
+                    for e in events
+                ],
+                hide_index=True,
+                width="stretch",
+            )
+
+    with col_inv:
+        st.markdown("**3. Billing & Invoices**")
+        invoices = ctx["invoices"]
+        if not invoices:
+            st.info("No invoice records found.")
+        else:
+            st.dataframe(
+                [
+                    {
+                        "Invoice ID": inv["invoice_id"],
+                        "Type": inv["record_type"],
+                        "Amount": exceptions.fmt_usd(inv["amount_cents"]),
+                        "Carrier": inv["carrier_code"],
+                        "Date": inv["invoice_date"],
+                    }
+                    for inv in invoices
+                ],
+                hide_index=True,
+                width="stretch",
+            )
+
+
+def main() -> None:
+    db_path = bootstrap_database()
+
+    st.title("SwiftShip Logistics — Revenue Leakage & Reconciliation")
+    st.caption(
+        f"Reconciling ERP orders, carrier tracking, and billing ledger "
+        f"(fixed as-of: `{exceptions.AS_OF}`)"
+    )
+
+    with _open_db(db_path) as conn:
+        kpis = exceptions.get_dashboard_kpis(conn)
+        summary = exceptions.get_summary(conn)
+        top_fixes = exceptions.get_top_fixes(conn, limit=3)
+        refunds = exceptions.get_customer_refunds(conn)
+        all_exceptions = exceptions.get_filtered_exceptions(conn)
+        quarantine_rows = exceptions.get_quarantine_records(conn)
+
+        # KPI Row
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Total $ at Risk", exceptions.fmt_usd(kpis["total_at_risk_cents"]))
+        k2.metric(
+            "SLA Breach Rate",
+            f"{kpis['sla_breach_rate'] * 100:.2f}%",
+            help=(
+                f"{kpis['sla_breached_count']} breached out of "
+                f"{kpis['sla_eligible_count']} non-cancelled orders delivered or due"
+            ),
+        )
+        k3.metric(
+            "Overcharges Found",
+            exceptions.fmt_usd(kpis["overcharge_cents"]),
+            delta=f"{kpis['overcharge_count']} invoices",
+            delta_color="off",
+        )
+        k4.metric("Quarantined Records", str(kpis["quarantined_count"]))
+
+        # Sidebar Filters
+        st.sidebar.header("Filter Exceptions")
+        carrier_options = sorted({e["carrier_code"] for e in all_exceptions})
+        tier_options = sorted({e["tier"] for e in all_exceptions})
+        type_options = sorted({e["type"] for e in all_exceptions})
+
+        selected_carriers = st.sidebar.multiselect(
+            "Carrier", options=carrier_options, default=carrier_options
+        )
+        selected_tiers = st.sidebar.multiselect(
+            "Customer Tier", options=tier_options, default=tier_options
+        )
+        selected_types = st.sidebar.multiselect(
+            "Exception Type", options=type_options, default=type_options
+        )
+
+        filtered = exceptions.get_filtered_exceptions(
+            conn,
+            carriers=selected_carriers or None,
+            tiers=selected_tiers or None,
+            types=selected_types or None,
+        )
+
+        tab_overview, tab_quarantine = st.tabs(
+            [
+                f"Exceptions & Impact ({len(filtered)})",
+                f"Quarantine ({len(quarantine_rows)})",
+            ]
+        )
+
+        with tab_overview:
+            # Breakdowns side by side
+            b1, b2 = st.columns(2)
+            with b1:
+                st.subheader("Impact by Exception Type")
+                st.dataframe(
+                    [
+                        {"Exception Type": t, "At Risk": exceptions.fmt_usd(c)}
+                        for t, c in summary["by_type"].items()
+                    ],
+                    hide_index=True,
+                    width="stretch",
+                )
+            with b2:
+                st.subheader("Impact by Carrier")
+                st.dataframe(
+                    [
+                        {"Carrier": carrier, "At Risk": exceptions.fmt_usd(c)}
+                        for carrier, c in summary["by_carrier"].items()
+                    ],
+                    hide_index=True,
+                    width="stretch",
+                )
+
+            st.subheader("Top 3 Fixes Ranked by Dollars")
+            st.dataframe(
+                [
+                    {
+                        "Rank": f"#{f['rank']}",
+                        "Dollars at Risk": exceptions.fmt_usd(f["amount_cents"]),
+                        "Cases": f["count"],
+                        "Category": f"{f['type']} / {f['reason']}",
+                        "Recommended Fix": f["action"],
+                    }
+                    for f in top_fixes
+                ],
+                hide_index=True,
+                width="stretch",
+            )
+
+            st.divider()
+            st.subheader("Exceptions (click a row to inspect ERP, Tracking & Billing)")
+
+            if not filtered:
+                st.info("No exceptions match the selected filters.")
+            else:
+                table_rows: list[dict[str, Any]] = [
+                    {
+                        "ID": e["id"],
+                        "Type": e["type"],
+                        "Reason": e["reason"],
+                        "Order ID": e["order_id"],
+                        "Invoice ID": e["invoice_id"],
+                        "Event ID": e["event_id"],
+                        "Carrier": e["carrier_code"],
+                        "Tier": e["tier"],
+                        "At Risk": exceptions.fmt_usd(e["amount_cents"]),
+                    }
+                    for e in filtered
+                ]
+                selection = st.dataframe(
+                    table_rows,
+                    hide_index=True,
+                    width="stretch",
+                    on_select="rerun",
+                    selection_mode="single-row",
+                )
+                selected_indices = selection.selection.rows if selection and selection.selection else []
+                chosen_exc_id = (
+                    filtered[selected_indices[0]]["id"]
+                    if selected_indices
+                    else filtered[0]["id"]
+                )
+                _render_side_by_side_detail(conn, chosen_exc_id)
+
+            st.divider()
+            refund_total = sum(r["amount_cents"] for r in refunds)
+            st.subheader(
+                f"Customer Refund Claims — {len(refunds)} claims ({exceptions.fmt_usd(refund_total)})"
+            )
+            st.caption("Displayed separately for visibility; excluded from Total $ at Risk.")
+            st.dataframe(
+                [
+                    {
+                        "Invoice ID": r["invoice_id"],
+                        "Order ID": r["order_id"],
+                        "Carrier": r["carrier_code"],
+                        "Refund Amount": exceptions.fmt_usd(r["amount_cents"]),
+                        "Date": r["invoice_date"],
+                    }
+                    for r in refunds
+                ],
+                hide_index=True,
+                width="stretch",
+            )
+
+        with tab_quarantine:
+            st.subheader("Quarantined Records (Unreadable or Conflicting)")
+            st.caption("No record is silently dropped; each row keeps its raw text and exact reason.")
+            st.dataframe(
+                [
+                    {
+                        "ID": q["id"],
+                        "Source": q["source"],
+                        "Status": q["status"],
+                        "Reason": q["reason"],
+                        "Raw Text": q["raw_text"],
+                    }
+                    for q in quarantine_rows
+                ],
+                hide_index=True,
+                width="stretch",
+            )
+
+
+if __name__ == "__main__":
+    main()
