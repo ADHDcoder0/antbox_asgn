@@ -14,6 +14,9 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+import ingest
+import seed
+
 AS_OF = "2026-12-31T00:00:00Z"
 DEFAULT_DB_PATH = Path(__file__).resolve().parent / "swiftship.db"
 RULES_SQL_PATH = Path(__file__).resolve().parent / "rules.sql"
@@ -368,6 +371,239 @@ def get_customer_refunds(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             "carrier_code": r[2],
             "amount_cents": r[3],
             "invoice_date": r[4],
+        }
+        for r in rows
+    ]
+
+
+def ensure_database(
+    db_path: Path = DEFAULT_DB_PATH,
+    data_dir: Path = ingest.DEFAULT_DATA_DIR,
+    as_of: str = AS_OF,
+) -> None:
+    """Seed (if needed), ingest, and reconcile automatically on first run."""
+    needs_bootstrap = not db_path.exists()
+    if not needs_bootstrap:
+        with sqlite3.connect(db_path) as conn:
+            has_orders = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='orders'"
+            ).fetchone()
+            needs_bootstrap = has_orders is None
+
+    if needs_bootstrap:
+        if not (data_dir / "orders.csv").exists():
+            seed.generate_all(data_dir)
+        ingest.ingest_all(data_dir=data_dir, db_path=db_path)
+        run_reconciliation(db_path=db_path, as_of=as_of)
+
+
+def get_dashboard_kpis(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Compute top-level KPIs from SQLite without any estimates."""
+    total_at_risk_cents = conn.execute(
+        "SELECT COALESCE(SUM(amount_cents), 0) FROM exceptions"
+    ).fetchone()[0]
+
+    sla_breached_count = conn.execute(
+        "SELECT COUNT(*) FROM exceptions WHERE type = 'sla_breach'"
+    ).fetchone()[0]
+
+    sla_eligible_count = conn.execute(
+        "SELECT COUNT(*) FROM v_order_facts "
+        "WHERE status <> 'Cancelled' "
+        "  AND (delivered_at IS NOT NULL "
+        "       OR deadline_utc <= (SELECT value FROM rule_params WHERE key = 'as_of'))"
+    ).fetchone()[0]
+
+    sla_breach_rate = (
+        sla_breached_count / sla_eligible_count if sla_eligible_count > 0 else 0.0
+    )
+
+    overcharge_count, overcharge_cents = conn.execute(
+        "SELECT COUNT(*), COALESCE(SUM(amount_cents), 0) "
+        "FROM exceptions WHERE type = 'billing_overcharge'"
+    ).fetchone()
+
+    quarantined_count = conn.execute(
+        "SELECT COUNT(*) FROM quarantine WHERE status = 'open'"
+    ).fetchone()[0]
+
+    return {
+        "total_at_risk_cents": total_at_risk_cents,
+        "sla_breached_count": sla_breached_count,
+        "sla_eligible_count": sla_eligible_count,
+        "sla_breach_rate": sla_breach_rate,
+        "overcharge_count": overcharge_count,
+        "overcharge_cents": overcharge_cents,
+        "quarantined_count": quarantined_count,
+    }
+
+
+def get_filtered_exceptions(
+    conn: sqlite3.Connection,
+    carriers: list[str] | None = None,
+    tiers: list[str] | None = None,
+    types: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Return exceptions filtered by carrier, customer tier, and exception type."""
+    clauses: list[str] = []
+    params: list[Any] = []
+
+    if carriers:
+        placeholders = ",".join("?" for _ in carriers)
+        clauses.append(f"carrier_code IN ({placeholders})")
+        params.extend(carriers)
+
+    if tiers:
+        include_null = "N/A" in tiers
+        named_tiers = [t for t in tiers if t != "N/A"]
+        tier_parts: list[str] = []
+        if named_tiers:
+            placeholders = ",".join("?" for _ in named_tiers)
+            tier_parts.append(f"tier IN ({placeholders})")
+            params.extend(named_tiers)
+        if include_null:
+            tier_parts.append("tier IS NULL")
+        if tier_parts:
+            clauses.append("(" + " OR ".join(tier_parts) + ")")
+
+    if types:
+        placeholders = ",".join("?" for _ in types)
+        clauses.append(f"type IN ({placeholders})")
+        params.extend(types)
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    query = (
+        "SELECT id, type, reason, order_id, invoice_id, event_id, "
+        "carrier_code, tier, amount_cents, note "
+        f"FROM exceptions {where_sql} "
+        "ORDER BY amount_cents DESC, id ASC"
+    )
+    rows = conn.execute(query, params).fetchall()
+    return [
+        {
+            "id": r[0],
+            "type": r[1],
+            "reason": r[2],
+            "order_id": r[3] or "",
+            "invoice_id": r[4] or "",
+            "event_id": r[5] or "",
+            "carrier_code": r[6],
+            "tier": r[7] or "N/A",
+            "amount_cents": r[8],
+            "note": r[9] or "",
+        }
+        for r in rows
+    ]
+
+
+def get_exception_context(conn: sqlite3.Connection, exception_id: int) -> dict[str, Any]:
+    """Fetch side-by-side ERP order, tracking events, and invoices for an exception."""
+    exc_row = conn.execute(
+        "SELECT id, type, reason, order_id, invoice_id, event_id, "
+        "carrier_code, tier, amount_cents, note "
+        "FROM exceptions WHERE id = ?",
+        (exception_id,),
+    ).fetchone()
+    if exc_row is None:
+        raise ValueError(f"exception_id {exception_id} not found")
+
+    exc = {
+        "id": exc_row[0],
+        "type": exc_row[1],
+        "reason": exc_row[2],
+        "order_id": exc_row[3],
+        "invoice_id": exc_row[4],
+        "event_id": exc_row[5],
+        "carrier_code": exc_row[6],
+        "tier": exc_row[7],
+        "amount_cents": exc_row[8],
+        "note": exc_row[9],
+    }
+
+    order_id = exc["order_id"]
+    erp_order: dict[str, Any] | None = None
+    if order_id:
+        ord_row = conn.execute(
+            "SELECT f.order_id, f.customer_name, f.tier, f.carrier_code, f.value_cents, "
+            "f.weight_kg, f.promised_date, f.status, f.delivered_at, f.last_event_at, "
+            "f.latest_status, (rc.base_cents + rc.per_kg_cents * f.weight_kg) AS contracted_cents "
+            "FROM v_order_facts f "
+            "LEFT JOIN rate_card rc ON rc.carrier_code = f.carrier_code "
+            "WHERE f.order_id = ?",
+            (order_id,),
+        ).fetchone()
+        if ord_row is not None:
+            erp_order = {
+                "order_id": ord_row[0],
+                "customer_name": ord_row[1],
+                "tier": ord_row[2],
+                "carrier_code": ord_row[3],
+                "value_cents": ord_row[4],
+                "weight_kg": ord_row[5],
+                "promised_date": ord_row[6],
+                "status": ord_row[7],
+                "delivered_at": ord_row[8],
+                "last_event_at": ord_row[9],
+                "latest_status": ord_row[10],
+                "contracted_cents": ord_row[11],
+            }
+
+    tracking_rows = conn.execute(
+        "SELECT event_id, order_id, carrier_code, status, event_time, arrival_seq "
+        "FROM events WHERE order_id = ? OR event_id = ? "
+        "ORDER BY event_time ASC, arrival_seq ASC",
+        (order_id or "", exc["event_id"] or ""),
+    ).fetchall()
+    tracking_events = [
+        {
+            "event_id": r[0],
+            "order_id": r[1],
+            "carrier_code": r[2],
+            "status": r[3],
+            "event_time": r[4],
+            "arrival_seq": r[5],
+        }
+        for r in tracking_rows
+    ]
+
+    invoice_rows = conn.execute(
+        "SELECT invoice_id, order_id, carrier_code, record_type, amount_cents, invoice_date "
+        "FROM invoices WHERE order_id = ? OR invoice_id = ? "
+        "ORDER BY invoice_date ASC, invoice_id ASC",
+        (order_id or "", exc["invoice_id"] or ""),
+    ).fetchall()
+    invoices = [
+        {
+            "invoice_id": r[0],
+            "order_id": r[1],
+            "carrier_code": r[2],
+            "record_type": r[3],
+            "amount_cents": r[4],
+            "invoice_date": r[5],
+        }
+        for r in invoice_rows
+    ]
+
+    return {
+        "exception": exc,
+        "erp_order": erp_order,
+        "tracking_events": tracking_events,
+        "invoices": invoices,
+    }
+
+
+def get_quarantine_records(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Return all quarantined records ordered by ID."""
+    rows = conn.execute(
+        "SELECT id, source, reason, raw_text, status FROM quarantine ORDER BY id ASC"
+    ).fetchall()
+    return [
+        {
+            "id": r[0],
+            "source": r[1],
+            "reason": r[2],
+            "raw_text": r[3],
+            "status": r[4],
         }
         for r in rows
     ]
