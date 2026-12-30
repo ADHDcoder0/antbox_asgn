@@ -1,0 +1,14 @@
+# Python caches and virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Generated SQLite database (rebuilt from data/ by the pipeline)
+*.db
+*.sqlite
+*.sqlite3
+
+# Local secrets (never commit)
+.streamlit/secrets.toml
+.env
