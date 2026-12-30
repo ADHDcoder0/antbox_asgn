@@ -16,6 +16,7 @@ import streamlit as st
 
 import emails
 import exceptions
+import ingest
 
 st.set_page_config(
     page_title="SwiftShip Reconciliation Dashboard",
@@ -306,6 +307,14 @@ def main() -> None:
         with tab_quarantine:
             st.subheader("Quarantined Records (Unreadable or Conflicting)")
             st.caption("No record is silently dropped; each row keeps its raw text and exact reason.")
+
+            if "replay_feedback" in st.session_state:
+                fb_ok, fb_msg = st.session_state.pop("replay_feedback")
+                if fb_ok:
+                    st.success(fb_msg)
+                else:
+                    st.error(fb_msg)
+
             st.dataframe(
                 [
                     {
@@ -320,6 +329,42 @@ def main() -> None:
                 hide_index=True,
                 width="stretch",
             )
+
+            open_quarantine = [q for q in quarantine_rows if q["status"] == "open"]
+            st.divider()
+            st.subheader("Edit & Replay Quarantined Record")
+            if not open_quarantine:
+                st.success("All quarantined records have been resolved.")
+            else:
+                labels = {
+                    q["id"]: f"#{q['id']} [{q['source']}] — {q['reason'][:70]}"
+                    for q in open_quarantine
+                }
+                chosen_qid = st.selectbox(
+                    "Select an open quarantined record to fix",
+                    options=[q["id"] for q in open_quarantine],
+                    format_func=lambda qid: labels[qid],
+                )
+                chosen_row = next(q for q in open_quarantine if q["id"] == chosen_qid)
+                st.caption(f"Original rejection reason: {chosen_row['reason']}")
+                edited_text = st.text_area(
+                    "Edit raw record (CSV line for orders/invoices, JSON object for tracking)",
+                    value=chosen_row["raw_text"],
+                    key=f"quarantine_edit_{chosen_qid}",
+                    height=100,
+                )
+                if st.button("Replay Through Validation Pipeline", type="primary"):
+                    fx_rates = ingest.load_fx_rates(ingest.DEFAULT_DATA_DIR / "fx_rates.csv")
+                    result = ingest.replay_quarantined_record(
+                        conn, chosen_qid, edited_text, fx_rates
+                    )
+                    if result["ok"]:
+                        conn.commit()
+                        exceptions.rebuild_exceptions(conn)
+                        st.session_state["replay_feedback"] = (True, result["message"])
+                        st.rerun()
+                    else:
+                        st.error(f"Replay rejected: {result['message']}")
 
 
 if __name__ == "__main__":

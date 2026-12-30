@@ -608,6 +608,102 @@ def ingest_all(
     }
 
 
+def replay_quarantined_record(
+    conn: sqlite3.Connection,
+    quarantine_id: int,
+    edited_raw_text: str,
+    fx_rates: dict[str, Decimal],
+) -> dict[str, Any]:
+    """Replay an edited quarantined record through the exact same validation pipeline.
+
+    Uses a SQLite SAVEPOINT so failed edit attempts report the exact validation
+    reason without cluttering the quarantine table. On success, marks the
+    quarantine row as 'replayed'.
+    """
+    q_row = conn.execute(
+        "SELECT source, status FROM quarantine WHERE id = ?", (quarantine_id,)
+    ).fetchone()
+    if q_row is None:
+        raise ValueError(f"quarantine id {quarantine_id} not found")
+
+    source, status = q_row
+    if status == "replayed":
+        return {
+            "ok": False,
+            "outcome": "already_replayed",
+            "message": f"Quarantine record #{quarantine_id} has already been replayed.",
+        }
+
+    cleaned = edited_raw_text.strip()
+    if not cleaned:
+        return {"ok": False, "outcome": "quarantined", "message": "Edited record text is empty."}
+
+    conn.execute("SAVEPOINT replay_attempt")
+    try:
+        if source == "orders":
+            parsed_rows = list(csv.reader(io.StringIO(cleaned)))
+            if not parsed_rows or not parsed_rows[0]:
+                conn.execute("ROLLBACK TO SAVEPOINT replay_attempt")
+                conn.execute("RELEASE SAVEPOINT replay_attempt")
+                return {"ok": False, "outcome": "quarantined", "message": "Empty CSV row."}
+            raw_fields = parsed_rows[0]
+            canonical_raw = _row_to_csv_line(raw_fields)
+            outcome = ingest_order_row(conn, raw_fields, canonical_raw, fx_rates)
+            lookup_hash = _sha256(f"orders\n{canonical_raw}")
+        elif source == "invoices":
+            parsed_rows = list(csv.reader(io.StringIO(cleaned)))
+            if not parsed_rows or not parsed_rows[0]:
+                conn.execute("ROLLBACK TO SAVEPOINT replay_attempt")
+                conn.execute("RELEASE SAVEPOINT replay_attempt")
+                return {"ok": False, "outcome": "quarantined", "message": "Empty CSV row."}
+            raw_fields = parsed_rows[0]
+            canonical_raw = _row_to_csv_line(raw_fields)
+            outcome = ingest_invoice_row(conn, raw_fields, canonical_raw, fx_rates)
+            lookup_hash = _sha256(f"invoices\n{canonical_raw}")
+        elif source == "tracking":
+            try:
+                raw_obj = json.loads(cleaned)
+            except json.JSONDecodeError as exc:
+                conn.execute("ROLLBACK TO SAVEPOINT replay_attempt")
+                conn.execute("RELEASE SAVEPOINT replay_attempt")
+                return {"ok": False, "outcome": "quarantined", "message": f"Invalid JSON: {exc}"}
+            next_seq = conn.execute(
+                "SELECT COALESCE(MAX(arrival_seq), 0) + 1 FROM events"
+            ).fetchone()[0]
+            outcome = ingest_event_obj(conn, raw_obj, arrival_seq=next_seq)
+            lookup_hash = _sha256(f"tracking\n{json.dumps(raw_obj, sort_keys=True)}")
+        else:
+            conn.execute("ROLLBACK TO SAVEPOINT replay_attempt")
+            conn.execute("RELEASE SAVEPOINT replay_attempt")
+            raise ValueError(f"unsupported quarantine source: {source!r}")
+
+        if outcome in ("loaded", "skipped_duplicate"):
+            conn.execute(
+                "UPDATE quarantine SET status = 'replayed' WHERE id = ?",
+                (quarantine_id,),
+            )
+            conn.execute("RELEASE SAVEPOINT replay_attempt")
+            msg = (
+                "Record validated, loaded into SQLite, and marked as replayed."
+                if outcome == "loaded"
+                else "Edited record matches an existing loaded row (exact duplicate); marked replayed."
+            )
+            return {"ok": True, "outcome": outcome, "message": msg}
+
+        # Validation failed or conflicted: capture exact reason then roll back savepoint
+        reason_row = conn.execute(
+            "SELECT reason FROM quarantine WHERE raw_hash = ?", (lookup_hash,)
+        ).fetchone()
+        reason = reason_row[0] if reason_row else "Validation failed."
+        conn.execute("ROLLBACK TO SAVEPOINT replay_attempt")
+        conn.execute("RELEASE SAVEPOINT replay_attempt")
+        return {"ok": False, "outcome": "quarantined", "message": reason}
+    except Exception:
+        conn.execute("ROLLBACK TO SAVEPOINT replay_attempt")
+        conn.execute("RELEASE SAVEPOINT replay_attempt")
+        raise
+
+
 def main() -> None:
     report = ingest_all()
     print("Ingestion complete:")
