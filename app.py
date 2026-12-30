@@ -1,7 +1,7 @@
 """SwiftShip Logistics Reconciliation Dashboard (Streamlit).
 
 Presentation layer only: reads precomputed figures from SQLite via helpers in
-exceptions.py and automatically bootstraps the database on first run.
+exceptions.py and emails.py, and automatically bootstraps the database on first run.
 
 Usage:
     streamlit run app.py
@@ -12,17 +12,110 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 
+import altair as alt
+import pandas as pd
 import streamlit as st
 
 import emails
 import exceptions
 import ingest
 
+# Visual identity tokens (aligned with .streamlit/config.toml)
+BG_COLOR = "#101722"
+SURFACE_COLOR = "#192433"
+ELEVATED_COLOR = "#223144"
+PRIMARY_BLUE = "#4C8DFF"
+MAIN_TEXT = "#EDF2F8"
+SECONDARY_TEXT = "#A6B3C4"
+POSITIVE_COLOR = "#42B883"
+WARNING_COLOR = "#E5AD55"
+CRITICAL_COLOR = "#E16D73"
+
 st.set_page_config(
-    page_title="SwiftShip Reconciliation Dashboard",
-    page_icon="📦",
+    page_title="SwiftShip Logistics — Logistics Reconciliation",
     layout="wide",
+    initial_sidebar_state="expanded",
 )
+
+
+def _inject_minimal_styles() -> None:
+    """Apply restrained typography, tabular numerals, and subtle surface hierarchy."""
+    st.markdown(
+        f"""
+        <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+        html, body, [class*="css"] {{
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+        }}
+        [data-testid="stMetricValue"],
+        [data-testid="stDataFrame"],
+        table {{
+            font-variant-numeric: tabular-nums;
+        }}
+        [data-testid="stMetric"] {{
+            background-color: {SURFACE_COLOR};
+            border: 1px solid {ELEVATED_COLOR};
+            border-radius: 8px;
+            padding: 0.85rem 1rem;
+        }}
+        [data-testid="stMetricLabel"] p {{
+            color: {SECONDARY_TEXT};
+            font-size: 0.85rem;
+            font-weight: 500;
+        }}
+        [data-testid="stMetricValue"] {{
+            color: {MAIN_TEXT};
+            font-size: 1.65rem;
+            font-weight: 600;
+        }}
+        .swiftship-eyebrow {{
+            color: {PRIMARY_BLUE};
+            font-size: 0.78rem;
+            font-weight: 600;
+            letter-spacing: 0.08em;
+            text-transform: uppercase;
+            margin-bottom: 0.15rem;
+        }}
+        .swiftship-title {{
+            color: {MAIN_TEXT};
+            font-size: 1.85rem;
+            font-weight: 700;
+            margin: 0 0 0.25rem 0;
+            line-height: 1.2;
+        }}
+        .swiftship-subtitle {{
+            color: {SECONDARY_TEXT};
+            font-size: 0.95rem;
+            margin: 0;
+        }}
+        .swiftship-badge {{
+            display: inline-block;
+            background-color: {ELEVATED_COLOR};
+            color: {MAIN_TEXT};
+            border: 1px solid #30445E;
+            border-radius: 6px;
+            padding: 0.28rem 0.65rem;
+            font-size: 0.8rem;
+            font-variant-numeric: tabular-nums;
+            margin-top: 0.35rem;
+        }}
+        .swiftship-email-meta {{
+            color: {SECONDARY_TEXT};
+            font-size: 0.86rem;
+            margin: 0 0 0.2rem 0;
+        }}
+        .swiftship-email-body {{
+            color: {MAIN_TEXT};
+            font-size: 0.92rem;
+            line-height: 1.55;
+            white-space: pre-wrap;
+            word-wrap: break-word;
+            margin-top: 0.6rem;
+        }}
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 @st.cache_resource
@@ -36,22 +129,159 @@ def _open_db(db_path: str) -> sqlite3.Connection:
     return sqlite3.connect(db_path)
 
 
+def _build_horizontal_bar_chart(
+    data: pd.DataFrame,
+    category_col: str,
+    category_title: str,
+    bar_color: str = PRIMARY_BLUE,
+) -> alt.LayerChart:
+    """Build a dark-themed horizontal Altair bar chart with exact USD labels."""
+    max_usd = float(data["amount_usd"].max()) if not data.empty else 0.0
+    x_max = max(max_usd * 1.28, 100.0)
+    chart_height = max(145, len(data) * 44 + 30)
+
+    base = alt.Chart(data).encode(
+        y=alt.Y(
+            f"{category_col}:N",
+            sort=alt.EncodingSortField(field="amount_cents", order="descending"),
+            title=None,
+            axis=alt.Axis(
+                labelColor=MAIN_TEXT,
+                labelFontSize=12,
+                labelLimit=180,
+                ticks=False,
+                domainColor=ELEVATED_COLOR,
+            ),
+        ),
+        x=alt.X(
+            "amount_usd:Q",
+            title="Exposure (USD)",
+            scale=alt.Scale(domain=[0, x_max]),
+            axis=alt.Axis(
+                format="$,.0f",
+                labelColor=SECONDARY_TEXT,
+                titleColor=SECONDARY_TEXT,
+                gridColor=ELEVATED_COLOR,
+                domainColor=ELEVATED_COLOR,
+                tickCount=4,
+            ),
+        ),
+        tooltip=[
+            alt.Tooltip(f"{category_col}:N", title=category_title),
+            alt.Tooltip("amount_label:N", title="Exposure"),
+            alt.Tooltip("count:Q", title="Exceptions"),
+        ],
+    )
+
+    bars = base.mark_bar(color=bar_color, cornerRadiusTopRight=4, cornerRadiusBottomRight=4, height=24)
+    labels = base.mark_text(
+        align="left",
+        baseline="middle",
+        dx=6,
+        color=MAIN_TEXT,
+        fontSize=12,
+        fontWeight=500,
+    ).encode(text="amount_label:N")
+
+    return (
+        (bars + labels)
+        .properties(height=chart_height)
+        .configure_view(stroke=None, fill=SURFACE_COLOR)
+        .configure(background=SURFACE_COLOR)
+    )
+
+
+def _render_exposure_charts(df: pd.DataFrame, heading_prefix: str = "") -> None:
+    """Render side-by-side horizontal exposure charts from a single DataFrame."""
+    if df.empty:
+        st.info("No exceptions match the current selection.")
+        return
+
+    by_type = exceptions.aggregate_exposure_by_type(df)
+    by_carrier = exceptions.aggregate_exposure_by_carrier(df)
+
+    c1, c2 = st.columns(2)
+    with c1:
+        st.markdown(f"**{heading_prefix}Exposure by Exception Type**")
+        st.altair_chart(
+            _build_horizontal_bar_chart(by_type, "label", "Exception Type", PRIMARY_BLUE),
+            width="stretch",
+        )
+    with c2:
+        st.markdown(f"**{heading_prefix}Exposure by Carrier**")
+        st.altair_chart(
+            _build_horizontal_bar_chart(by_carrier, "carrier_code", "Carrier", PRIMARY_BLUE),
+            width="stretch",
+        )
+
+
+def _parse_email_sections(body: str) -> tuple[dict[str, str], str]:
+    """Split To/From/Subject header lines from the body without altering email content."""
+    headers: dict[str, str] = {}
+    lines = body.splitlines()
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        if not line.strip():
+            idx += 1
+            break
+        if ":" in line:
+            key, val = line.split(":", 1)
+            if key.strip() in ("To", "From", "Subject"):
+                headers[key.strip()] = val.strip()
+                idx += 1
+                continue
+        break
+    return headers, "\n".join(lines[idx:]).strip()
+
+
+def _render_email_card(title: str, email_data: dict[str, Any]) -> None:
+    """Render a wrapped, readable email preview preserving exact generated text."""
+    headers, content = _parse_email_sections(email_data["body"])
+    with st.container(border=True):
+        st.markdown(f"**{title}**")
+        if "To" in headers:
+            st.markdown(
+                f"<p class='swiftship-email-meta'><strong>To:</strong> {headers['To']}</p>",
+                unsafe_allow_html=True,
+            )
+        if "From" in headers:
+            st.markdown(
+                f"<p class='swiftship-email-meta'><strong>From:</strong> {headers['From']}</p>",
+                unsafe_allow_html=True,
+            )
+        subject_text = headers.get("Subject") or email_data.get("subject", "")
+        if subject_text:
+            st.markdown(
+                f"<p class='swiftship-email-meta'><strong>Subject:</strong> {subject_text}</p>",
+                unsafe_allow_html=True,
+            )
+        st.divider()
+        st.markdown(
+            f"<div class='swiftship-email-body'>{content}</div>",
+            unsafe_allow_html=True,
+        )
+
+
 def _render_side_by_side_detail(conn: sqlite3.Connection, exception_id: int) -> None:
     ctx = exceptions.get_exception_context(conn, exception_id)
     exc = ctx["exception"]
+    erp = ctx["erp_order"]
 
+    type_label = exceptions.format_exception_type(exc["type"])
     st.subheader(
-        f"Record Detail — Exception #{exc['id']} "
-        f"({exc['type']} / {exc['reason']} · {exceptions.fmt_usd(exc['amount_cents'])})"
+        f"Exception Investigation — #{exc['id']} · {type_label} "
+        f"({exceptions.fmt_usd(exc['amount_cents'])})"
     )
+    meta_parts = [f"Internal type: `{exc['type']}`", f"Reason: `{exc['reason']}`"]
     if exc["note"]:
-        st.caption(f"Rule note: {exc['note']}")
+        meta_parts.append(exc["note"])
+    st.caption(" · ".join(meta_parts))
 
     col_erp, col_track, col_inv = st.columns(3)
 
     with col_erp:
-        st.markdown("**1. ERP Order**")
-        erp = ctx["erp_order"]
+        st.markdown("**ERP Order**")
         if erp is None:
             st.warning(f"No matching ERP order found for `{exc['order_id'] or 'N/A'}`.")
         else:
@@ -60,24 +290,26 @@ def _render_side_by_side_detail(conn: sqlite3.Connection, exception_id: int) -> 
                 if erp["contracted_cents"] is not None
                 else "N/A"
             )
-            st.table(
+            st.dataframe(
                 [
                     {"Field": "Order ID", "Value": erp["order_id"]},
                     {"Field": "Customer", "Value": erp["customer_name"]},
-                    {"Field": "Tier", "Value": erp["tier"]},
+                    {"Field": "Customer Tier", "Value": erp["tier"]},
                     {"Field": "Carrier", "Value": erp["carrier_code"]},
+                    {"Field": "Promised Delivery Date", "Value": erp["promised_date"]},
+                    {"Field": "Order Status", "Value": erp["status"]},
                     {"Field": "Order Value", "Value": exceptions.fmt_usd(erp["value_cents"])},
                     {"Field": "Weight (kg)", "Value": str(erp["weight_kg"])},
                     {"Field": "Contracted Rate", "Value": contracted_str},
-                    {"Field": "Promised Date", "Value": erp["promised_date"]},
-                    {"Field": "ERP Status", "Value": erp["status"]},
                     {"Field": "Delivered At", "Value": erp["delivered_at"] or "Not delivered"},
                     {"Field": "Latest Event Status", "Value": erp["latest_status"] or "None"},
-                ]
+                ],
+                hide_index=True,
+                width="stretch",
             )
 
     with col_track:
-        st.markdown("**2. Carrier Tracking (by event time)**")
+        st.markdown("**Tracking (chronological by event_time)**")
         events = ctx["tracking_events"]
         if not events:
             st.info("No tracking events recorded.")
@@ -86,8 +318,8 @@ def _render_side_by_side_detail(conn: sqlite3.Connection, exception_id: int) -> 
                 [
                     {
                         "Event ID": e["event_id"],
-                        "Status": e["status"],
-                        "Event Time (UTC)": e["event_time"],
+                        "Event Timestamp (UTC)": e["event_time"],
+                        "Event Status": e["status"],
                         "Arrival #": e["arrival_seq"],
                     }
                     for e in events
@@ -97,27 +329,40 @@ def _render_side_by_side_detail(conn: sqlite3.Connection, exception_id: int) -> 
             )
 
     with col_inv:
-        st.markdown("**3. Billing & Invoices**")
+        st.markdown("**Billing and Invoices**")
         invoices = ctx["invoices"]
+        contracted_display = (
+            exceptions.fmt_usd(erp["contracted_cents"])
+            if erp and erp["contracted_cents"] is not None
+            else "N/A"
+        )
         if not invoices:
             st.info("No invoice records found.")
         else:
-            st.dataframe(
-                [
+            inv_rows: list[dict[str, Any]] = []
+            for inv in invoices:
+                is_flagged_inv = exc["invoice_id"] == inv["invoice_id"]
+                risk_str = (
+                    exceptions.fmt_usd(exc["amount_cents"])
+                    if is_flagged_inv
+                    else ("Excluded (refund)" if inv["record_type"] == "customer_refund" else "$0.00")
+                )
+                inv_rows.append(
                     {
                         "Invoice ID": inv["invoice_id"],
-                        "Type": inv["record_type"],
-                        "Amount": exceptions.fmt_usd(inv["amount_cents"]),
-                        "Carrier": inv["carrier_code"],
-                        "Date": inv["invoice_date"],
+                        "Invoice Type": inv["record_type"],
+                        "Original Amount": exceptions.fmt_usd(inv["amount_cents"]),
+                        "Contracted Amount": (
+                            contracted_display
+                            if inv["record_type"] == "carrier_charge"
+                            else "N/A"
+                        ),
+                        "Amount at Risk": risk_str,
                     }
-                    for inv in invoices
-                ],
-                hide_index=True,
-                width="stretch",
-            )
+                )
+            st.dataframe(inv_rows, hide_index=True, width="stretch")
 
-    # Operator workflow actions persisted to audit_log
+    # Preserve existing operator workflow actions persisted to audit_log
     st.markdown("**Operator Actions (saved to `audit_log`)**")
     action_note = st.text_input(
         "Optional note",
@@ -158,17 +403,33 @@ def _render_side_by_side_detail(conn: sqlite3.Connection, exception_id: int) -> 
 
 
 def main() -> None:
+    _inject_minimal_styles()
     db_path = bootstrap_database()
 
-    st.title("SwiftShip Logistics — Revenue Leakage & Reconciliation")
-    st.caption(
-        f"Reconciling ERP orders, carrier tracking, and billing ledger "
-        f"(fixed as-of: `{exceptions.AS_OF}`)"
-    )
+    # A. Compact Header
+    h_left, h_right = st.columns([4, 1.4])
+    with h_left:
+        st.markdown("<div class='swiftship-eyebrow'>SwiftShip Logistics</div>", unsafe_allow_html=True)
+        st.markdown("<h1 class='swiftship-title'>Logistics Reconciliation</h1>", unsafe_allow_html=True)
+        st.markdown(
+            "<p class='swiftship-subtitle'>"
+            "Identifies operational and financial discrepancies across ERP orders, "
+            "carrier tracking, and billing ledgers."
+            "</p>",
+            unsafe_allow_html=True,
+        )
+    with h_right:
+        st.markdown(
+            f"<div style='text-align:right;'>"
+            f"<span class='swiftship-badge'>As of {exceptions.AS_OF}</span>"
+            f"</div>",
+            unsafe_allow_html=True,
+        )
+
+    st.divider()
 
     with _open_db(db_path) as conn:
         kpis = exceptions.get_dashboard_kpis(conn)
-        summary = exceptions.get_summary(conn)
         top_fixes = exceptions.get_top_fixes(conn, limit=3)
         refunds = exceptions.get_customer_refunds(conn)
         all_exceptions = exceptions.get_filtered_exceptions(conn)
@@ -176,51 +437,94 @@ def main() -> None:
         latest_actions = exceptions.get_latest_audit_actions(conn)
         audit_rows = exceptions.get_audit_log(conn)
 
-        # KPI Row
-        k1, k2, k3, k4 = st.columns(4)
-        k1.metric("Total $ at Risk", exceptions.fmt_usd(kpis["total_at_risk_cents"]))
-        k2.metric(
-            "SLA Breach Rate",
-            f"{kpis['sla_breach_rate'] * 100:.2f}%",
-            help=(
-                f"{kpis['sla_breached_count']} breached out of "
-                f"{kpis['sla_eligible_count']} non-cancelled orders delivered or due"
-            ),
-        )
-        k3.metric(
-            "Overcharges Found",
-            exceptions.fmt_usd(kpis["overcharge_cents"]),
-            delta=f"{kpis['overcharge_count']} invoices",
-            delta_color="off",
-        )
-        k4.metric("Quarantined Records", str(kpis["quarantined_count"]))
+        all_df = exceptions.build_exceptions_dataframe(all_exceptions, latest_actions)
 
-        # Sidebar Filters
+        # B. Financial Overview (4 existing KPIs, database-derived)
+        st.subheader("Financial Overview")
+        k1, k2, k3, k4 = st.columns(4)
+        with k1:
+            st.metric(
+                "Total Amount at Risk",
+                exceptions.fmt_usd(kpis["total_at_risk_cents"]),
+                help="Exact reconciled financial exposure across all active exceptions (no double-counting).",
+            )
+            st.caption(f"{len(all_exceptions)} active exceptions reconciled")
+        with k2:
+            st.metric(
+                "SLA Breach Rate",
+                f"{kpis['sla_breach_rate'] * 100:.2f}%",
+                help=(
+                    f"{kpis['sla_breached_count']} breached out of "
+                    f"{kpis['sla_eligible_count']} non-cancelled orders delivered or due"
+                ),
+            )
+            st.caption(
+                f"{kpis['sla_breached_count']} / {kpis['sla_eligible_count']} delivered or due orders"
+            )
+        with k3:
+            st.metric(
+                "Overcharges",
+                exceptions.fmt_usd(kpis["overcharge_cents"]),
+                help="Carrier billing overcharges above 102% rate tolerance, cancelled bills, or duplicates.",
+            )
+            st.caption(f"{kpis['overcharge_count']} disputed carrier invoices")
+        with k4:
+            st.metric(
+                "Quarantined Records",
+                str(kpis["quarantined_count"]),
+                help="Unreadable or conflicting source records held safely for review.",
+            )
+            st.caption("Held with raw text & exact reason")
+
+        # Sidebar Filters (internal keys preserved; human-readable labels for display)
         st.sidebar.header("Filter Exceptions")
         carrier_options = sorted({e["carrier_code"] for e in all_exceptions})
         tier_options = sorted({e["tier"] for e in all_exceptions})
         type_options = sorted({e["type"] for e in all_exceptions})
 
         selected_carriers = st.sidebar.multiselect(
-            "Carrier", options=carrier_options, default=carrier_options
+            "Carrier",
+            options=carrier_options,
+            default=carrier_options,
+            key="filter_carriers",
         )
         selected_tiers = st.sidebar.multiselect(
-            "Customer Tier", options=tier_options, default=tier_options
+            "Customer Tier",
+            options=tier_options,
+            default=tier_options,
+            key="filter_tiers",
         )
         selected_types = st.sidebar.multiselect(
-            "Exception Type", options=type_options, default=type_options
+            "Exception Type",
+            options=type_options,
+            default=type_options,
+            format_func=exceptions.format_exception_type,
+            key="filter_types",
         )
 
-        filtered = exceptions.get_filtered_exceptions(
-            conn,
-            carriers=selected_carriers or None,
-            tiers=selected_tiers or None,
-            types=selected_types or None,
+        # Shared filtered dataset: if a filter has 0 selected options, return empty result
+        if not selected_carriers or not selected_tiers or not selected_types:
+            filtered: list[dict[str, Any]] = []
+        else:
+            filtered = exceptions.get_filtered_exceptions(
+                conn,
+                carriers=selected_carriers,
+                tiers=selected_tiers,
+                types=selected_types,
+            )
+
+        filtered_df = exceptions.build_exceptions_dataframe(filtered, latest_actions)
+        filtered_total_cents = int(filtered_df["amount_cents"].sum()) if not filtered_df.empty else 0
+
+        st.sidebar.divider()
+        st.sidebar.caption(
+            f"Filtered scope: **{len(filtered_df)}** of {len(all_df)} exceptions · "
+            f"**{exceptions.fmt_usd(filtered_total_cents)}** at risk"
         )
 
         tab_overview, tab_diagnosis, tab_quarantine, tab_audit = st.tabs(
             [
-                f"Exceptions & Impact ({len(filtered)})",
+                f"Exceptions & Exposure ({len(filtered_df)})",
                 "Diagnosis & Emails",
                 f"Quarantine ({len(quarantine_rows)})",
                 f"Audit Log ({len(audit_rows)})",
@@ -228,82 +532,91 @@ def main() -> None:
         )
 
         with tab_overview:
-            # Breakdowns side by side
-            b1, b2 = st.columns(2)
-            with b1:
-                st.subheader("Impact by Exception Type")
-                st.dataframe(
-                    [
-                        {"Exception Type": t, "At Risk": exceptions.fmt_usd(c)}
-                        for t, c in summary["by_type"].items()
-                    ],
-                    hide_index=True,
-                    width="stretch",
-                )
-            with b2:
-                st.subheader("Impact by Carrier")
-                st.dataframe(
-                    [
-                        {"Carrier": carrier, "At Risk": exceptions.fmt_usd(c)}
-                        for carrier, c in summary["by_carrier"].items()
-                    ],
-                    hide_index=True,
-                    width="stretch",
-                )
+            # C. Operational Exposure (overall baseline)
+            st.subheader("Operational Exposure")
+            st.caption("Total financial exposure across the reconciled dataset, sorted by impact.")
+            _render_exposure_charts(all_df)
 
-            st.subheader("Top 3 Fixes Ranked by Dollars")
-            st.dataframe(
-                [
-                    {
-                        "Rank": f"#{f['rank']}",
-                        "Dollars at Risk": exceptions.fmt_usd(f["amount_cents"]),
-                        "Cases": f["count"],
-                        "Category": f"{f['type']} / {f['reason']}",
-                        "Recommended Fix": f["action"],
-                    }
-                    for f in top_fixes
-                ],
-                hide_index=True,
-                width="stretch",
-            )
+            with st.expander("Top 3 Fixes Ranked by Dollars", expanded=False):
+                st.dataframe(
+                    [
+                        {
+                            "Rank": f"#{f['rank']}",
+                            "Dollars at Risk": exceptions.fmt_usd(f["amount_cents"]),
+                            "Cases": f["count"],
+                            "Category": (
+                                f"{exceptions.format_exception_type(f['type'])} · {f['reason']}"
+                            ),
+                            "Recommended Fix": f["action"],
+                        }
+                        for f in top_fixes
+                    ],
+                    hide_index=True,
+                    width="stretch",
+                )
 
             st.divider()
-            st.subheader("Exceptions (click a row to inspect ERP, Tracking & Billing)")
+
+            # D. Exception Investigation Area with shared Graph / Table selector
+            ctrl_left, ctrl_right = st.columns([3, 1.2])
+            with ctrl_left:
+                st.subheader("Exception Investigation")
+                st.caption(
+                    f"Showing {len(filtered_df)} of {len(all_df)} exceptions · "
+                    f"Filtered exposure: **{exceptions.fmt_usd(filtered_total_cents)}**"
+                )
+            with ctrl_right:
+                view_mode = st.segmented_control(
+                    "View mode",
+                    options=["Table", "Graph"],
+                    default="Table",
+                    key="exception_view_mode",
+                    label_visibility="collapsed",
+                )
+                if view_mode is None:
+                    view_mode = "Table"
 
             if "audit_feedback" in st.session_state:
                 st.success(st.session_state.pop("audit_feedback"))
 
-            if not filtered:
+            if filtered_df.empty:
                 st.info("No exceptions match the selected filters.")
             else:
-                table_rows: list[dict[str, Any]] = [
-                    {
-                        "ID": e["id"],
-                        "Type": e["type"],
-                        "Reason": e["reason"],
-                        "Order ID": e["order_id"],
-                        "Invoice ID": e["invoice_id"],
-                        "Event ID": e["event_id"],
-                        "Carrier": e["carrier_code"],
-                        "Tier": e["tier"],
-                        "At Risk": exceptions.fmt_usd(e["amount_cents"]),
-                        "Latest Action": latest_actions.get(e["id"], "Open"),
+                chosen_exc_id = int(filtered_df.iloc[0]["id"])
+
+                if view_mode == "Table":
+                    display_df = exceptions.format_exceptions_for_display(filtered_df)
+                    selection = st.dataframe(
+                        display_df,
+                        hide_index=True,
+                        width="stretch",
+                        on_select="rerun",
+                        selection_mode="single-row",
+                    )
+                    selected_indices = (
+                        selection.selection.rows if selection and selection.selection else []
+                    )
+                    if selected_indices:
+                        chosen_exc_id = int(filtered_df.iloc[selected_indices[0]]["id"])
+                else:
+                    _render_exposure_charts(filtered_df, heading_prefix="Filtered ")
+                    exc_options = filtered_df["id"].tolist()
+                    exc_labels = {
+                        int(row["id"]): (
+                            f"#{int(row['id'])} · {row['order_id'] or 'Orphan'} · "
+                            f"{exceptions.format_exception_type(row['type'])} · "
+                            f"{exceptions.fmt_usd(int(row['amount_cents']))}"
+                        )
+                        for _, row in filtered_df.iterrows()
                     }
-                    for e in filtered
-                ]
-                selection = st.dataframe(
-                    table_rows,
-                    hide_index=True,
-                    width="stretch",
-                    on_select="rerun",
-                    selection_mode="single-row",
-                )
-                selected_indices = selection.selection.rows if selection and selection.selection else []
-                chosen_exc_id = (
-                    filtered[selected_indices[0]]["id"]
-                    if selected_indices
-                    else filtered[0]["id"]
-                )
+                    chosen_exc_id = st.selectbox(
+                        "Inspect exception details",
+                        options=exc_options,
+                        format_func=lambda eid: exc_labels[int(eid)],
+                        key="graph_view_exception_select",
+                    )
+
+                st.divider()
                 _render_side_by_side_detail(conn, chosen_exc_id)
 
             st.divider()
@@ -311,7 +624,7 @@ def main() -> None:
             st.subheader(
                 f"Customer Refund Claims — {len(refunds)} claims ({exceptions.fmt_usd(refund_total)})"
             )
-            st.caption("Displayed separately for visibility; excluded from Total $ at Risk.")
+            st.caption("Displayed separately for visibility; excluded from Total Amount at Risk.")
             st.dataframe(
                 [
                     {
@@ -331,28 +644,29 @@ def main() -> None:
             st.subheader("Top 3 Exceptions — Plain-English Root Causes")
             st.caption("Generated strictly from SQLite values (no LLM calls).")
             for idx, diag in enumerate(emails.diagnose_top_exceptions(conn, limit=3), start=1):
-                st.markdown(
-                    f"**#{idx} — {diag['order_id']} ({diag['type']} / {diag['reason']} · "
-                    f"{exceptions.fmt_usd(diag['amount_cents'])})**"
-                )
-                st.write(diag["root_cause"])
+                with st.container(border=True):
+                    st.markdown(
+                        f"**#{idx} · {diag['order_id']} · "
+                        f"{exceptions.format_exception_type(diag['type'])} · "
+                        f"{exceptions.fmt_usd(diag['amount_cents'])}**"
+                    )
+                    st.write(diag["root_cause"])
 
             st.divider()
             col_dispute, col_customer = st.columns(2)
-
             with col_dispute:
                 dispute = emails.carrier_dispute_email(conn)
-                st.subheader(f"Carrier Dispute Notice ({dispute['carrier_code']})")
-                st.code(dispute["body"], language="text")
-
+                _render_email_card(f"Carrier Dispute Notice ({dispute['carrier_code']})", dispute)
             with col_customer:
                 update = emails.customer_update_email(conn)
-                st.subheader(f"Customer Update ({update['order_id']})")
-                st.code(update["body"], language="text")
+                _render_email_card(f"Customer Update ({update['order_id']})", update)
 
         with tab_quarantine:
-            st.subheader("Quarantined Records (Unreadable or Conflicting)")
-            st.caption("No record is silently dropped; each row keeps its raw text and exact reason.")
+            st.subheader("Quarantine & Data Quality")
+            st.caption(
+                "Records that failed strict validation or conflicted with an existing ID. "
+                "Nothing is silently dropped."
+            )
 
             if "replay_feedback" in st.session_state:
                 fb_ok, fb_msg = st.session_state.pop("replay_feedback")
@@ -361,21 +675,40 @@ def main() -> None:
                 else:
                     st.error(fb_msg)
 
-            st.dataframe(
-                [
+            q_display_rows: list[dict[str, Any]] = []
+            for q in quarantine_rows:
+                rec_id, plain_reason = exceptions.explain_quarantine_reason(
+                    q["source"], q["raw_text"], q["reason"]
+                )
+                q_display_rows.append(
                     {
                         "ID": q["id"],
+                        "Record ID": rec_id,
                         "Source": q["source"],
                         "Status": q["status"],
-                        "Reason": q["reason"],
-                        "Raw Text": q["raw_text"],
+                        "Explanation": plain_reason,
+                        "Technical Reason": q["reason"],
                     }
-                    for q in quarantine_rows
-                ],
-                hide_index=True,
-                width="stretch",
-            )
+                )
 
+            st.dataframe(q_display_rows, hide_index=True, width="stretch")
+
+            with st.expander("Inspect raw quarantined payloads", expanded=False):
+                st.dataframe(
+                    [
+                        {
+                            "ID": q["id"],
+                            "Source": q["source"],
+                            "Technical Reason": q["reason"],
+                            "Raw Text": q["raw_text"],
+                        }
+                        for q in quarantine_rows
+                    ],
+                    hide_index=True,
+                    width="stretch",
+                )
+
+            # Preserve existing Stretch 6A Edit & Replay UI untouched
             open_quarantine = [q for q in quarantine_rows if q["status"] == "open"]
             st.divider()
             st.subheader("Edit & Replay Quarantined Record")
@@ -425,7 +758,7 @@ def main() -> None:
                             "Timestamp (UTC)": a["created_at"],
                             "Exception ID": a["exception_id"],
                             "Order ID": a["order_id"],
-                            "Type": a["exception_type"],
+                            "Type": exceptions.format_exception_type(a["exception_type"]),
                             "Action": a["action"],
                             "Note": a["note"],
                         }
