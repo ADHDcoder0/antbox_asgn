@@ -11,6 +11,7 @@ Usage:
 from __future__ import annotations
 
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ import ingest
 import seed
 
 AS_OF = "2026-12-31T00:00:00Z"
+VALID_AUDIT_ACTIONS = ("Approve Dispute", "Mark Resolved", "Escalate")
 DEFAULT_DB_PATH = Path(__file__).resolve().parent / "swiftship.db"
 RULES_SQL_PATH = Path(__file__).resolve().parent / "rules.sql"
 
@@ -604,6 +606,77 @@ def get_quarantine_records(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             "reason": r[2],
             "raw_text": r[3],
             "status": r[4],
+        }
+        for r in rows
+    ]
+
+
+def record_audit_action(
+    conn: sqlite3.Connection,
+    exception_id: int,
+    action: str,
+    note: str = "",
+) -> int:
+    """Persist an operator action (Approve Dispute / Mark Resolved / Escalate) to audit_log."""
+    if action not in VALID_AUDIT_ACTIONS:
+        raise ValueError(
+            f"invalid audit action {action!r} (expected one of {VALID_AUDIT_ACTIONS})"
+        )
+    exists = conn.execute(
+        "SELECT 1 FROM exceptions WHERE id = ?", (exception_id,)
+    ).fetchone()
+    if exists is None:
+        raise ValueError(f"exception_id {exception_id} not found")
+
+    created_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with conn:
+        cur = conn.execute(
+            "INSERT INTO audit_log (exception_id, action, note, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (exception_id, action, note.strip(), created_at),
+        )
+    return int(cur.lastrowid)
+
+
+def get_latest_audit_actions(conn: sqlite3.Connection) -> dict[int, str]:
+    """Return mapping of exception_id -> most recent action from audit_log."""
+    rows = conn.execute(
+        "SELECT exception_id, action FROM audit_log ORDER BY id ASC"
+    ).fetchall()
+    return {exc_id: action for exc_id, action in rows}
+
+
+def get_audit_log(
+    conn: sqlite3.Connection,
+    exception_id: int | None = None,
+) -> list[dict[str, Any]]:
+    """Return persisted audit_log entries, newest first."""
+    if exception_id is not None:
+        rows = conn.execute(
+            "SELECT a.id, a.exception_id, e.order_id, e.type, a.action, a.note, a.created_at "
+            "FROM audit_log a "
+            "LEFT JOIN exceptions e ON e.id = a.exception_id "
+            "WHERE a.exception_id = ? "
+            "ORDER BY a.id DESC",
+            (exception_id,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT a.id, a.exception_id, e.order_id, e.type, a.action, a.note, a.created_at "
+            "FROM audit_log a "
+            "LEFT JOIN exceptions e ON e.id = a.exception_id "
+            "ORDER BY a.id DESC"
+        ).fetchall()
+
+    return [
+        {
+            "id": r[0],
+            "exception_id": r[1],
+            "order_id": r[2] or "",
+            "exception_type": r[3] or "",
+            "action": r[4],
+            "note": r[5] or "",
+            "created_at": r[6],
         }
         for r in rows
     ]
